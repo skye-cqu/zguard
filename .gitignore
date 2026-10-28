@@ -1,0 +1,23 @@
+# 运行时状态/审计/锁(本机痕迹,不入库;虽不含令牌,也不该公开)
+.zguard/
+
+# 依赖与构建产物(本项目零依赖,防御性保留)
+node_modules/
+dist/
+
+# 凭证与环境(脚本从 ~/.zcode 读凭证;这些模式防止误放副本)
+.env
+.env.*
+*.key
+credentials*.json
+*.pem
+
+# 日志与临时文件
+*.log
+tmp/
+cache/
+
+# OS / 编辑器
+.DS_Store
+Thumbs.db
+desktop.ini
