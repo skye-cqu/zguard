@@ -1,6 +1,6 @@
 # zguard — ZCode 额度监控 / 自动重置 / 任务自动续跑
 
-独立组件(单文件 `zguard.mjs`,零依赖,Node ≥ 18)。基于对 ZCode 客户端(桌面版 3.16.3 / CLI 0.17.0)的只读逆向调查实现:
+独立组件(单文件 `zguard.mjs`,零依赖,Node ≥ 22.13,用到内置 `node:sqlite`)。基于对 ZCode 客户端(桌面版 3.16.3 / CLI 0.17.0)的只读逆向调查实现:
 
 - **复用官方机制**:会话续跑直接调用官方 CLI(`--resume` / `-p`);凭证读取复用客户端自身的 `enc:v1` AES-256-GCM 方案;不修改 ZCode 客户端任何源码与数据。
 - **监控的额度池**:个人订阅(`account:bigmodel-individual-coding-plan`)的 5 小时信用池与周池(经 `open.bigmodel.cn/api/monitor/usage/quota/limit`)。**体验套餐(`account:bigmodel-start-plan`)是另一套体系**(token 授予,`billing/balance` 接口,CLI 凭证无法读取),不在监控范围——其会话也从未因此中断。
@@ -53,7 +53,49 @@ node zguard.mjs continue --cwd "D:\Projects\某目录" [--prompt 请继续]   # 
 2. `session/resume` 物化会话 → `session/subscribe` 订阅事件 → `session/send` 注入提示词(默认「请继续」);
 3. 关键一步:`modelSelection` 指向 `provider_config.json` 里的一次性**桥接 provider**(个人型、`api-key` 接入、`anthropic-messages` → `https://open.bigmodel.cn/api/anthropic`),计量走同一个编码计划池——绕开"Select a model"死锁。
 
-桥接 provider 需一次性写入 `~/.zcode/v2/provider_config.json`(`providerId` 必须是 UUID 格式,`group: "standard-personal"`;**含 API key,该文件不在本仓库、绝不入库**)。已实测:注入后 `turn.completed`,回复与用量正常落库。
+桥接 provider 需一次性写入 `~/.zcode/v2/provider_config.json`(**改前先备份该文件**;`providerId` 必须是 UUID 格式,`group` 只接受 `"standard-personal"`;**含 API key,该文件不在本仓库、绝不入库**)。已实测:注入后 `turn.completed`,回复与用量正常落库。
+
+## 在其他机器上使用
+
+前置条件:
+
+1. **Node ≥ 22.13**(内置 `node:sqlite`;22.5~22.12 需加 `--experimental-sqlite` 运行)。过低版本启动时会得到明确提示。
+2. **ZCode 桌面版已安装并至少登录过一次**(`~/.zcode/v2/credentials.json` 存在)。CLI 路径按平台自动探测(Windows 盘符根/LOCALAPPDATA、macOS `/Applications`、Linux `/opt` 等),装在特殊位置时设 `ZGUARD_ZCODE_CLI`。
+
+开箱即用(无需任何额外配置):`monitor` / `status` / `reset-card list` / `reset-card use` / `track` / `resume` / `self-test` / 交互菜单。
+
+仅 `continue`(续接桌面会话)需要一次性添加桥接 provider——在 `~/.zcode/v2/provider_config.json` 的 `config.providerConfigRules.providerRules[]` 追加(把 `<YOUR_API_KEY>` 换成智谱开放平台的 API key;providerId 固定用这个 UUID,zguard 代码里已对应):
+
+```json
+{
+  "providerId": "7a1c9e02-3b4d-4e5f-8a6b-9c0d1e2f3a4b",
+  "providerName": "ZGuard Coding Plan Bridge",
+  "enabled": true,
+  "config": {
+    "group": "standard-personal",
+    "access": { "type": "api-key", "apiKey": "<YOUR_API_KEY>" },
+    "api": { "type": "anthropic-messages", "baseUrl": "https://open.bigmodel.cn/api/anthropic" },
+    "personalModelIds": ["GLM-5.3"],
+    "modelOrder": ["GLM-5.3"]
+  }
+}
+```
+
+并在 `config.modelConfigRules.providerModelRules[]` 追加:
+
+```json
+{
+  "modelId": "GLM-5.3",
+  "providerId": "7a1c9e02-3b4d-4e5f-8a6b-9c0d1e2f3a4b",
+  "config": {
+    "enabled": true,
+    "properties": { "contextWindow": 300000, "inputFormat": { "supportsImage": false, "supportsVideo": false } },
+    "optionSpecs": { "maxOutputTokens": { "max": 68000 } }
+  }
+}
+```
+
+不配桥接 provider 只影响 `continue`,其余功能全部正常。配置结构与客户端版本相关(按 3.16.x 校准),升级 ZCode 后若 `continue` 报 `provider_not_found`,对照客户端新版的规则结构检查。
 
 ## 异常处理策略(按错误类型分流)
 
@@ -132,7 +174,7 @@ node zguard.mjs continue --cwd "D:\Projects\某目录" [--prompt 请继续]   # 
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `ZGUARD_ORIGIN` | `https://zcode.z.ai` | zcode 端点(origin,覆盖 mcp/usage、reset) |
-| `ZGUARD_ZCODE_CLI` | `D:\ZCode\resources\glm\zcode.cjs` | 官方 CLI 路径 |
+| `ZGUARD_ZCODE_CLI` | 按平台自动探测 | 官方 CLI `zcode.cjs` 路径(自动探测 Windows 常见盘符/LOCALAPPDATA、macOS /Applications、Linux /opt 等;探测不到时必须设此项) |
 | `ZGUARD_CREDENTIALS` | `~/.zcode/v2/credentials.json` | 凭证文件 |
 | `ZGUARD_QUOTA_URL` | 自动探测 | 额度池 URL(探测成功后自动缓存到 state) |
 | `ZGUARD_STATE_DIR` | `<脚本目录>/.zguard` | 状态目录 |

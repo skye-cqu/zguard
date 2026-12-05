@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// zguard — ZCode 额度监控 / 异常恢复 / 任务自动续跑(独立组件,零依赖,Node>=18)
+// zguard — ZCode 额度监控 / 异常恢复 / 任务自动续跑(独立组件,零依赖,Node>=22.13,用到内置 node:sqlite)
 //
 // 设计约束(对应调查报告):
 //   - 只调用 ZCode 官方 CLI 与客户端已在用的查询接口;不修改 ZCode 客户端源码。
@@ -19,9 +19,27 @@ import { spawn } from 'node:child_process';
 
 // ---------- 常量 ----------
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 const ORIGIN = (process.env.ZGUARD_ORIGIN || 'https://zcode.z.ai').replace(/\/+$/, '');
-const ZCODE_CLI = process.env.ZGUARD_ZCODE_CLI || 'D:\\ZCode\\resources\\glm\\zcode.cjs';
+const ZCODE_CLI = resolveZcodeCli();
+// CLI 路径:环境变量优先,其次按平台常见安装位置探测(跨机器可用);找不到返回 null,用到 CLI 的功能会给出明确提示
+function resolveZcodeCli() {
+  if (process.env.ZGUARD_ZCODE_CLI) return process.env.ZGUARD_ZCODE_CLI;
+  const cands = process.platform === 'win32' ? [
+    ...['C', 'D', 'E'].map(d => `${d}:\\ZCode\\resources\\glm\\zcode.cjs`),
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs', 'ZCode', 'resources', 'glm', 'zcode.cjs') : null,
+    'C:\\Program Files\\ZCode\\resources\\glm\\zcode.cjs',
+  ] : process.platform === 'darwin' ? [
+    '/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs',
+    path.join(os.homedir(), 'Applications', 'ZCode.app', 'Contents', 'Resources', 'glm', 'zcode.cjs'),
+  ] : [
+    '/opt/ZCode/resources/glm/zcode.cjs',
+    '/usr/lib/zcode/resources/glm/zcode.cjs',
+    '/usr/local/lib/zcode/resources/glm/zcode.cjs',
+  ];
+  for (const p of cands) { if (p) { try { if (fs.existsSync(p)) return p; } catch { /* 忽略不可读路径 */ } } }
+  return null;
+}
 const CREDENTIALS_PATH = process.env.ZGUARD_CREDENTIALS || path.join(os.homedir(), '.zcode', 'v2', 'credentials.json');
 const QUOTA_URL_OVERRIDE = process.env.ZGUARD_QUOTA_URL || '';
 const WEBHOOK_URL = process.env.ZGUARD_WEBHOOK_URL || '';
@@ -418,6 +436,7 @@ const BRIDGE_MODEL_ID = 'GLM-5.3';
 export async function continueDesktopSession(cwd, { prompt = '请继续', timeoutMs = RESUME_TIMEOUT_MS } = {}) {
   const hit = await resolveLatestSession(cwd);
   if (!hit) throw new Error(`该目录没有可续接的会话: ${cwd}`);
+  if (!ZCODE_CLI) { log('error', '未找到 ZCode CLI(continue 需要):请安装 ZCode 桌面版并登录,或设环境变量 ZGUARD_ZCODE_CLI 指向 zcode.cjs。'); audit('continue', { result: 'no-cli', cwd }); return { result: 'no-cli', session: hit }; }
   if (hit.running) { log('info', `会话仍在运行(${hit.title}),跳过续接。`); return { result: 'skipped-active', session: hit }; }
   log('info', `续接桌面会话 ${hit.id} 「${hit.title}」,注入: ${JSON.stringify(prompt)}`);
   audit('continue-start', { sessionId: hit.id, cwd });
@@ -482,11 +501,17 @@ export async function continueDesktopSession(cwd, { prompt = '请继续', timeou
 }
 
 // ---------- CLI 会话续跑 ----------
+// 跨平台杀进程树(Windows taskkill;POSIX SIGKILL)
+function killTree(pid) {
+  if (process.platform === 'win32') { try { spawn('taskkill', ['/PID', String(pid), '/T', '/F']); } catch { /* ignore */ } }
+  else { try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ } }
+}
 function spawnCli(args, { timeoutMs = RESUME_TIMEOUT_MS } = {}) {
+  if (!ZCODE_CLI) return Promise.resolve({ code: -1, timedOut: false, stdout: '', stderr: 'ZCode CLI not found (install ZCode desktop or set ZGUARD_ZCODE_CLI)' });
   return new Promise(resolve => {
     const child = spawn(process.execPath, [ZCODE_CLI, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '', stderr = '', done = false, timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; try { spawn('taskkill', ['/PID', String(child.pid), '/T', '/F']); } catch { try { child.kill('SIGKILL'); } catch { /* ignore */ } } }, timeoutMs);
+    const timer = setTimeout(() => { timedOut = true; killTree(child.pid); }, timeoutMs);
     child.stdout.on('data', d => { stdout += d; if (stdout.length > 400_000) stdout = stdout.slice(-200_000); });
     child.stderr.on('data', d => { stderr += d; if (stderr.length > 100_000) stderr = stderr.slice(-50_000); });
     const finish = code => {
@@ -1247,6 +1272,13 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   const cmd = args._[0];
   try {
+    {
+      const [maj, min] = process.versions.node.split('.').map(Number);
+      if (maj < 22 || (maj === 22 && min < 5)) {
+        log('error', `zguard 需要 Node ≥ 22.5(内置 node:sqlite;建议 22.13+ 免实验开关)。当前 ${process.versions.node}。`);
+        process.exitCode = 1; return;
+      }
+    }
     switch (cmd) {
       case 'self-test': return await selfTest();
       case 'verify': return await verify();
